@@ -116,13 +116,57 @@ Tokens are held only in memory for Graph POST requests and are not intentionally
 
 **Validation boundary:** repository checks are offline parsing/mocked tests, not live permission changes. The implementation starting point had its assignments checked separately; no Recon playbook run is claimed. Verify actual inherited permission use, collection coverage, and playbook results in a live Recon session before relying on them.
 
+## Optional Azure Policy deployment
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fx3nc0n%2Fperception-recon-agent-rbac-assignment-helper%2Fmain%2Fpolicy%2Fazuredeploy.json)
+
+The [subscription-scoped ARM template](policy/azuredeploy.json) creates a custom policy definition, an initiative with four role-specific references, and a custom remediation role. **Deploying the template does not assign the initiative, create a managed identity, or grant the agent access.** The button reads the published `main` branch; it becomes usable once the template is available there. No Bicep tooling is required.
+
+This optional path maintains **exact-subscription**, unconditional grants of the same four Azure roles. Deploy and assign separately in each selected subscription. It is not a management-group/fleet deployment or an RG-scoped policy: the rule evaluates subscriptions, so an RG assignment would not evaluate its parent subscription. Use the PowerShell helper for management-group or RG targets. Existing inherited grants do not satisfy this policy; remediation can deliberately add redundant subscription grants. A management-group grant already covers current/future descendants without this policy.
+
+### Deploy and assign in the portal
+
+1. Sign in to the intended tenant and select **Deploy to Azure**. Select the target subscription, keep the name prefix stable for later updates, and deploy. The deployer needs `Microsoft.Resources/deployments/*`, `Microsoft.Authorization/roleDefinitions/write`, `Microsoft.Authorization/policyDefinitions/write`, and `Microsoft.Authorization/policySetDefinitions/write`, plus corresponding reads at that subscription (for example, an appropriately authorized Owner). Creating the custom role requires role-definition management rights; Contributor alone is insufficient.
+2. Before assigning, verify the existing Recon principal with the helper's Azure-only `-WhatIf` against that subscription. The template does not perform the helper's tenant/Graph identity preflight. Copy the **object/principal ID**, not the application/client ID.
+3. Open **Azure Policy -> Definitions**, filter to the subscription, select **Recon agent: Azure subscription permissions**, and choose **Assign initiative**. Set **Scope** to that exact subscription. Supply the Recon principal ID under **Parameters**. Leave **Effect** as `DeployIfNotExists` for remediation, or select `AuditIfNotExists` for reporting without grant deployment.
+4. With `DeployIfNotExists`, open **Remediation**, select **Create a Managed Identity**, choose **System assigned managed identity**, and select its location. Review the required **Policy Remediation Operator** role. Each policy's `then.details.roleDefinitionIds` contains the deployed custom role's full resource ID, so the **Policy assignment wizard** can show and grant that role to the assignment's MI at the assignment scope when the administrator saves. This is distinct from the initial ARM deployment wizard. An existing user-assigned MI in the same tenant is also supported; selecting it additionally requires permission to assign that identity.
+5. Review and create the assignment. The assigning administrator needs policy-assignment write access **and** `Microsoft.Authorization/roleAssignments/write` to grant the remediation role to the MI at the subscription (for example, Resource Policy Contributor plus an appropriately authorized RBAC Administrator, or Owner). PIM, conditions, and deny assignments still apply. Verify the MI's role assignment in **Access control (IAM)**; the four agent reader roles are not sufficient for remediation.
+6. After evaluation, create remediation tasks for **each of the four initiative references** (`reader`, `keyVaultReader`, `logAnalyticsReader`, `securityReader`). The assignment wizard may offer a task for one selected reference; that does not remediate all four. Existing noncompliance, including drift detected by a later periodic evaluation, needs remediation tasks; it is not immediately repaired just because evaluation ran. Verify all four persisted agent grants and then validate collection in a live Recon session.
+
+### Managed identity privileges and limitations
+
+The **policy assignment MI** executes remediation; the **Recon agent identity** receives the four read roles. Never give the remediation role to the Recon agent. No Graph application permissions or Entra directory role is needed by the policy MI. Continue to grant the eight tenant-wide Graph permissions separately with `-Permissions Graph`.
+
+The template's custom remediation role permits only these control-plane operations at its assigned scope:
+
+| Action | Purpose |
+| --- | --- |
+| `Microsoft.Resources/deployments/*` | Run and inspect the subscription-level remediation deployments. |
+| `Microsoft.Resources/subscriptions/read` | Read subscription information. |
+| `Microsoft.Authorization/roleAssignments/read` | Read persisted RBAC assignments. |
+| `Microsoft.Authorization/roleAssignments/write` | Create the missing agent grants. |
+| `Microsoft.Authorization/roleDefinitions/read` | Resolve role definitions. |
+
+It has no data actions, role-definition writes, policy-definition writes, or role-assignment deletes. **It is still privileged:** unrestricted `roleAssignments/write` can grant other roles to other principals, not just these four roles to Recon. The policy template restricts its own writes, not the MI's RBAC authority. Protect the MI and policy definitions, scope the grant to the selected subscription, and use a dedicated MI rather than sharing it with unrelated workloads. Do not substitute Owner or Contributor to work around missing permissions.
+
+The wizard uses `roleDefinitionIds` for grants **at the assignment scope**. No `assignPermissions` metadata is set on `agentId`: that metadata expects a resource/scope ID, not a principal GUID, and is for granting permissions at a parameter-provided scope. CLI, SDK, or ARM-created policy assignments must explicitly create/select an MI and grant it the `remediationRoleId` returned by the template; those paths do **not** inherit the portal wizard's automatic RBAC step. Updating `roleDefinitionIds` later does not automatically update an existing MI's grants.
+
+Assignment existence checks match the principal, built-in role ID, exact subscription scope, and absence of an RBAC condition. Existing grants with other assignment names are accepted. Missing grants use deterministic assignment names for repeatable deployment. A conditional assignment for the same principal/role/scope can conflict with creating an unconditional replacement; have an administrator review it rather than automatically changing or deleting it. A bad principal ID or insufficient MI privileges causes remediation failure, not successful access verification.
+
+Disabling/deleting a policy assignment or changing its agent ID **does not revoke** previously granted agent permissions. Before revoking an agent grant, disable remediation so it cannot recreate the grant, then explicitly remove only the intended assignments. Review and remove the MI's remediation-role grant when retiring the assignment; delete the custom role/definitions only after removing dependent assignments. Policy compliance is not proof of effective access, Graph consent, or complete Recon assessment coverage.
+
+See Microsoft's [remediation identity and portal grant behavior](https://learn.microsoft.com/en-us/azure/governance/policy/how-to/remediate-resources) and [DeployIfNotExists evaluation behavior](https://learn.microsoft.com/en-us/azure/governance/policy/concepts/effect-deploy-if-not-exists).
+
 ## Offline checks
 
 No Pester or other test packages are required. Tests replace `az`, Graph writes, and propagation sleeps with mocks; they do not call Azure.
 
 ```powershell
 pwsh -NoProfile -File .\tests\ReconAgent-Permissions.Tests.ps1
+pwsh -NoProfile -File .\tests\Policy.Template.Tests.ps1
 ```
+
+Policy checks exercise the existence conditions against offline grant fixtures and check template wiring/ARM expression escaping. They do not execute Azure Policy, deploy the template, or prove portal wizard behavior. Validate deployment and all four remediation references in a non-production subscription before production use.
 
 ## Attribution and licensing
 
